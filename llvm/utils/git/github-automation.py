@@ -334,8 +334,6 @@ Thank you for submitting a Pull Request (PR) to the LLVM Project. Since this is 
 > [!IMPORTANT]
 > Please reply to this message to confirm that you have read these policies, especially the LLVM AI Tool Use Policy, and that any AI tool usage has been noted in the PR description.
 
----
-
 <details>
 <summary>Frequently asked questions</summary>
 
@@ -354,8 +352,6 @@ If you have not received any comments on your PR after a week, you can request a
 We only require contributors to have a public email address associated with their GitHub commits, see this [section](https://llvm.org/docs/DeveloperPolicy.html#email-addresses) of LLVM Developer Policy for details.
 
 </details>
-
----
 
 If you have questions, feel free to leave a comment on this PR, or ask on [LLVM Discord](https://discord.com/invite/xS7Z362) or [LLVM Discourse](https://discourse.llvm.org/).
 
