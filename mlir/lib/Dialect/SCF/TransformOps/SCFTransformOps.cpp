@@ -341,27 +341,140 @@ loopScheduling(scf::ForOp forOp,
   }
 }
 
-DiagnosedSilenceableFailure
-transform::LoopPipelineOp::applyToOne(transform::TransformRewriter &rewriter,
-                                      scf::ForOp target,
-                                      transform::ApplyToEachResultList &results,
-                                      transform::TransformState &state) {
-  scf::PipeliningOption options;
-  options.getScheduleFn =
-      [this](scf::ForOp forOp,
-             std::vector<std::pair<Operation *, unsigned>> &schedule) mutable {
-        loopScheduling(forOp, schedule, getIterationInterval(),
-                       getReadLatency());
-      };
-  scf::ForLoopPipeliningPattern pattern(options, target->getContext());
-  rewriter.setInsertionPoint(target);
-  FailureOr<scf::ForOp> patternResult =
-      scf::pipelineForLoop(rewriter, target, options);
-  if (succeeded(patternResult)) {
-    results.push_back(*patternResult);
-    return DiagnosedSilenceableFailure::success();
+/// Callback for PipeliningOption when the operations to issue one iteration
+/// ahead are given. They go in stage 0 with the operations of the body they
+/// depend on, all the others in stage 1. An operation of stage 0 that no other
+/// operation of stage 0 uses comes right after its last user in stage 1, so
+/// that the value it produces for the next iteration is not live together
+/// with the one of the current iteration. The rest of stage 0 comes first.
+static void
+aheadScheduling(scf::ForOp forOp, ArrayRef<Operation *> ahead,
+                std::vector<std::pair<Operation *, unsigned>> &schedule) {
+  Block *body = forOp.getBody();
+  llvm::SetVector<Operation *> stage0;
+  SmallVector<Operation *> worklist(ahead);
+  while (!worklist.empty()) {
+    Operation *op = worklist.pop_back_val();
+    if (!stage0.insert(op))
+      continue;
+    op->walk([&](Operation *nested) {
+      for (Value operand : nested->getOperands()) {
+        Operation *def = operand.getDefiningOp();
+        if (!def)
+          continue;
+        Operation *ancestor = body->findAncestorOpInBlock(*def);
+        if (ancestor && ancestor != op)
+          worklist.push_back(ancestor);
+      }
+    });
   }
-  return emitDefaultSilenceableFailure(target);
+
+  DenseMap<Operation *, SmallVector<Operation *>> placedAfter;
+  DenseSet<Operation *> late;
+  for (Operation &op : body->without_terminator()) {
+    if (!stage0.contains(&op))
+      continue;
+    Operation *lastUser = nullptr;
+    bool usedInStage0 = false;
+    for (Operation *user : op.getUsers()) {
+      Operation *ancestor = body->findAncestorOpInBlock(*user);
+      if (!ancestor || ancestor == body->getTerminator())
+        continue;
+      if (stage0.contains(ancestor)) {
+        usedInStage0 = true;
+        break;
+      }
+      if (!lastUser || lastUser->isBeforeInBlock(ancestor))
+        lastUser = ancestor;
+    }
+    if (usedInStage0 || !lastUser)
+      continue;
+    placedAfter[lastUser].push_back(&op);
+    late.insert(&op);
+  }
+
+  for (Operation &op : body->without_terminator())
+    if (stage0.contains(&op) && !late.contains(&op))
+      schedule.emplace_back(&op, 0);
+  for (Operation &op : body->without_terminator()) {
+    if (stage0.contains(&op))
+      continue;
+    schedule.emplace_back(&op, 1);
+    for (Operation *aheadOp : placedAfter.lookup(&op))
+      schedule.emplace_back(aheadOp, 0);
+  }
+}
+
+DiagnosedSilenceableFailure
+transform::LoopPipelineOp::apply(transform::TransformRewriter &rewriter,
+                                 transform::TransformResults &results,
+                                 transform::TransformState &state) {
+  SmallVector<Operation *> ahead;
+  if (getAhead())
+    llvm::append_range(ahead, state.getPayloadOps(getAhead()));
+
+  SmallVector<Operation *> pipelined;
+  SmallVector<std::pair<Operation *, StringRef>> failedLoops;
+  for (Operation *payload : state.getPayloadOps(getTarget())) {
+    auto target = cast<scf::ForOp>(payload);
+    scf::PipeliningOption options;
+    if (getAhead()) {
+      llvm::SetVector<Operation *> aheadInBody;
+      Block *body = target.getBody();
+      for (Operation *op : ahead) {
+        Operation *ancestor = body->findAncestorOpInBlock(*op);
+        if (ancestor && ancestor != body->getTerminator())
+          aheadInBody.insert(ancestor);
+      }
+      if (aheadInBody.empty()) {
+        failedLoops.emplace_back(
+            target, "no operation of 'ahead' in the body of this loop");
+        continue;
+      }
+      options.getScheduleFn =
+          [aheadInBody = aheadInBody.takeVector()](
+              scf::ForOp forOp,
+              std::vector<std::pair<Operation *, unsigned>> &schedule) {
+            aheadScheduling(forOp, aheadInBody, schedule);
+          };
+    } else {
+      options.getScheduleFn =
+          [this](scf::ForOp forOp,
+                 std::vector<std::pair<Operation *, unsigned>> &schedule) {
+            loopScheduling(forOp, schedule, getIterationInterval(),
+                           getReadLatency());
+          };
+    }
+    rewriter.setInsertionPoint(target);
+    FailureOr<scf::ForOp> patternResult =
+        scf::pipelineForLoop(rewriter, target, options);
+    if (succeeded(patternResult))
+      pipelined.push_back(*patternResult);
+    else
+      failedLoops.emplace_back(target, "when applied to this op");
+  }
+  results.set(cast<OpResult>(getTransformed()), pipelined);
+  if (failedLoops.empty())
+    return DiagnosedSilenceableFailure::success();
+  DiagnosedSilenceableFailure diag = emitSilenceableError()
+                                     << "failed to apply";
+  for (auto [op, note] : failedLoops)
+    diag.attachNote(op->getLoc()) << note;
+  return diag;
+}
+
+void transform::LoopPipelineOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  consumesHandle(getTargetMutable(), effects);
+  onlyReadsHandle(getAheadMutable(), effects);
+  producesHandle(getOperation()->getOpResults(), effects);
+  modifiesPayload(effects);
+}
+
+bool transform::LoopPipelineOp::allowsRepeatedHandleOperands() {
+  // The operations of `ahead` are nested in the loops, and they are collected
+  // before any loop is pipelined.
+  return true;
 }
 
 //===----------------------------------------------------------------------===//

@@ -88,6 +88,7 @@ class LoopPipelineOp(LoopPipelineOp):
         result_type: Type,
         target: Union[Operation, Value],
         *,
+        ahead: Optional[Union[Operation, Value]] = None,
         iteration_interval: Optional[Union[int, IntegerAttr]] = None,
         read_latency: Optional[Union[int, IntegerAttr]] = None,
         ip=None,
@@ -100,6 +101,7 @@ class LoopPipelineOp(LoopPipelineOp):
         super().__init__(
             result_type,
             _get_op_result_or_value(target),
+            ahead=None if ahead is None else _get_op_result_or_value(ahead),
             iteration_interval=iteration_interval,
             read_latency=read_latency,
             ip=ip,

@@ -730,3 +730,69 @@ module attributes {transform.with_named_sequence} {
     transform.yield
   }
 }
+
+// -----
+
+// Only the read of %B is issued one iteration ahead, right after its last use.
+
+// CHECK-LABEL: func.func @loop_pipeline_ahead
+//  CHECK-SAME:   %[[A:[a-zA-Z0-9_]+]]: memref<4x16xf32>, %[[B:[a-zA-Z0-9_]+]]: memref<4x16xf32>
+//       CHECK:   %[[B0:.+]] = vector.transfer_read %[[B]]
+//       CHECK:   scf.for %{{.+}} iter_args(%[[ACC:[a-zA-Z0-9_]+]] = %{{.+}}, %[[BI:[a-zA-Z0-9_]+]] = %[[B0]])
+//       CHECK:     %[[AI:.+]] = vector.transfer_read %[[A]]
+//       CHECK:     %[[M:.+]] = arith.mulf %[[AI]], %[[BI]]
+//       CHECK:     %[[BN:.+]] = vector.transfer_read %[[B]]
+//       CHECK:     %[[S:.+]] = arith.addf %[[M]], %[[ACC]]
+//       CHECK:     scf.yield %[[S]], %[[BN]]
+//   CHECK-NOT:   vector.transfer_read %[[B]]
+//       CHECK:   vector.transfer_read %[[A]]
+//       CHECK:   arith.mulf
+//       CHECK:   arith.addf
+func.func @loop_pipeline_ahead(%A: memref<4x16xf32>, %B: memref<4x16xf32>, %init: vector<16xf32>) -> vector<16xf32> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %cst = arith.constant 0.0 : f32
+  %0 = scf.for %i = %c0 to %c4 step %c1 iter_args(%acc = %init) -> (vector<16xf32>) {
+    %a = vector.transfer_read %A[%i, %c0], %cst {in_bounds = [true]} : memref<4x16xf32>, vector<16xf32>
+    %b = vector.transfer_read %B[%i, %c0], %cst {in_bounds = [true]} : memref<4x16xf32>, vector<16xf32>
+    %m = arith.mulf %a, %b : vector<16xf32>
+    %s = arith.addf %m, %acc : vector<16xf32>
+    scf.yield %s : vector<16xf32>
+  }
+  return %0 : vector<16xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg0: !transform.any_op {transform.readonly}) {
+    %mul = transform.structured.match ops{["arith.mulf"]} in %arg0 : (!transform.any_op) -> !transform.any_op
+    %loop = transform.get_parent_op %mul <op_name = "scf.for"> : (!transform.any_op) -> !transform.op<"scf.for">
+    %b = transform.get_producer_of_operand %mul[1] : (!transform.any_op) -> !transform.any_op
+    %1 = transform.loop.pipeline %loop ahead(%b) : (!transform.op<"scf.for">, !transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+func.func @loop_pipeline_ahead_not_in_loop(%A: memref<4xf32>, %x: f32) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %y = arith.addf %x, %x : f32
+  // expected-note @below {{no operation of 'ahead' in the body of this loop}}
+  scf.for %i = %c0 to %c4 step %c1 {
+    memref.store %y, %A[%i] : memref<4xf32>
+  }
+  return
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg0: !transform.any_op {transform.readonly}) {
+    %loop = transform.structured.match ops{["scf.for"]} in %arg0 : (!transform.any_op) -> !transform.op<"scf.for">
+    %add = transform.structured.match ops{["arith.addf"]} in %arg0 : (!transform.any_op) -> !transform.any_op
+    // expected-error @below {{failed to apply}}
+    %1 = transform.loop.pipeline %loop ahead(%add) : (!transform.op<"scf.for">, !transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}

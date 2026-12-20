@@ -232,8 +232,9 @@ def LoopPeelOp : Op<Transform_Dialect, "loop.peel",
 }
 
 def LoopPipelineOp : Op<Transform_Dialect, "loop.pipeline",
-    [FunctionalStyleTransformOpTrait, MemoryEffectsOpInterface,
-     TransformOpInterface, TransformEachOpTrait]> {
+    [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
+     DeclareOpInterfaceMethods<TransformOpInterface,
+         ["allowsRepeatedHandleOperands"]>]> {
   let summary = "Applies software pipelining to the loop";
   let description = [{
     Transforms the given loops one by one to achieve software pipelining for
@@ -248,6 +249,29 @@ def LoopPipelineOp : Op<Transform_Dialect, "loop.pipeline",
     arguments. Currently supports memref and vector transfer operations as
     memory reads/writes.
 
+    If `ahead` is given, the schedule is not computed from the attributes,
+    which are then ignored. The operations of `ahead` in the body of the loop
+    (or with an ancestor there) are issued one iteration ahead, with the
+    operations of the body they depend on; all the other operations stay in
+    their iteration. In the pipelined loop, each operation of `ahead` comes
+    right after the last operation that uses its results, so the value it
+    produces for the next iteration does not overlap with the one of the
+    current iteration. `ahead` is only read; like the other handles to
+    operations nested in the loop, it is invalidated. For instance, in a
+    micro-kernel the reads of one operand can be issued one iteration ahead
+    without the others:
+
+    ```mlir
+    %mma = transform.structured.match ops{["arm_neon.intr.smmla"]} in %f
+        : (!transform.any_op) -> !transform.any_op
+    %k_loop = transform.get_parent_op %mma <deduplicate, op_name = "scf.for">
+        : (!transform.any_op) -> !transform.op<"scf.for">
+    %rhs = transform.get_producer_of_operand %mma[2]
+        : (!transform.any_op) -> !transform.any_op
+    %0 = transform.loop.pipeline %k_loop ahead(%rhs)
+        : (!transform.op<"scf.for">, !transform.any_op) -> !transform.any_op
+    ```
+
     #### Return modes
 
     This operation ignores non-scf::For ops and drops them in the return.
@@ -258,20 +282,13 @@ def LoopPipelineOp : Op<Transform_Dialect, "loop.pipeline",
   }];
 
   let arguments = (ins Transform_ScfForOp:$target,
+                   Optional<TransformHandleTypeInterface>:$ahead,
                    DefaultValuedAttr<I64Attr, "1">:$iteration_interval,
                    DefaultValuedAttr<I64Attr, "10">:$read_latency);
   let results = (outs TransformHandleTypeInterface:$transformed);
 
   let assemblyFormat =
-    "$target oilist(`iteration_interval` `=` $iteration_interval | `read_latency` `=` $read_latency) attr-dict `:` functional-type(operands, results)";
-
-  let extraClassDeclaration = [{
-    ::mlir::DiagnosedSilenceableFailure applyToOne(
-        ::mlir::transform::TransformRewriter &rewriter,
-        ::mlir::scf::ForOp target,
-        ::mlir::transform::ApplyToEachResultList &results,
-        ::mlir::transform::TransformState &state);
-  }];
+    "$target (`ahead` `(` $ahead^ `)`)? oilist(`iteration_interval` `=` $iteration_interval | `read_latency` `=` $read_latency) attr-dict `:` functional-type(operands, results)";
 }
 
 def LoopPromoteIfOneIterationOp : Op<Transform_Dialect,
